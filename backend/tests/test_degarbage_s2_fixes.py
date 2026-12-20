@@ -1,0 +1,134 @@
+# 📡 Trading signals: https://194-242-56-10.sslip.io/m/gh
+"""Regression tests for the 2026-06-01 de-garbage round-2 fixes.
+
+Four functions returned an honest-but-wrong empty/unavailable envelope because
+of concrete, reproducible defects — NOT a real upstream outage. Each test pins
+the fix so the defect cannot silently return:
+
+* ECFC  — IMF DataMapper is keyed by ISO-3166 alpha-3; the function was passed
+          alpha-2 (``US``) and never mapped it, so ``.get("US")`` always missed.
+* SOSC  — the GDELT query used two adjacent parenthesised groups, which GDELT
+          rejects ("Parentheses may only be used around OR'd statements.") with
+          HTTP 200 + zero articles. The valid shape is a bare symbol ANDed with
+          a single OR-group.
+* DARK  — ``FINRAAdapter.ats_weekly`` filtered on ``issueSymbolIdentifier`` only
+          (no ``summaryTypeCode``) via a GET query-string, returning a stale
+          slice that topped out at 2023. The fix POSTs both filters incl.
+          ``ATS_W_SMBL``.
+* BRIEF — composed news by reading TOP's headlines under ``articles``/``rows``,
+          but TOP emits them under ``items`` — so every story was dropped and
+          the brief falsely reported ``provider_unavailable``.
+"""
+from __future__ import annotations
+
+import asyncio
+from typing import Any
+
+import pandas as pd
+import pytest
+
+
+# ── ECFC: ISO-2 → ISO-3 country normalisation ───────────────────────────────
+def test_ecfc_normalize_country_alpha2_to_alpha3() -> None:
+    from showme.engine.functions.macro.ecfc import _normalize_country
+
+    assert _normalize_country("US") == "USA"
+    assert _normalize_country("us") == "USA"
+    assert _normalize_country("JP") == "JPN"
+    assert _normalize_country("GB") == "GBR"
+    assert _normalize_country("UK") == "GBR"
+    assert _normalize_country("TR") == "TUR"
+    # Already alpha-3 or an IMF group code passes through untouched.
+    assert _normalize_country("USA") == "USA"
+    assert _normalize_country("DEU") == "DEU"
+    assert _normalize_country("EURO") == "EURO"
+
+
+# SOSC no longer builds a GDELT query (S3a: it reads Awareness entity sentiment);
+# its query-shape regression was removed with the GDELT path.
+
+
+# ── DARK: FINRA ats_weekly POSTs summaryTypeCode=ATS_W_SMBL + symbol ─────────
+def test_finra_ats_weekly_posts_summary_type_filter() -> None:
+    from showme.engine.data_sources.equity.finra_adapter import FINRAAdapter
+
+    captured: dict[str, Any] = {}
+
+    class _Resp:
+        status_code = 200
+
+        def raise_for_status(self) -> None:  # noqa: D401
+            return None
+
+        def json(self) -> list[dict[str, Any]]:
+            return [{
+                "weekStartDate": "2026-05-04",
+                "issueSymbolIdentifier": "AAPL",
+                "MPID": "XYZ",
+                "totalWeeklyShareQuantity": 1000,
+                "totalWeeklyTradeCount": 10,
+            }]
+
+    class _Client:
+        async def post(self, url: str, json: dict[str, Any] | None = None,
+                       headers: dict[str, Any] | None = None, **kw: Any) -> _Resp:
+            captured["url"] = url
+            captured["json"] = json
+            return _Resp()
+
+    adapter = FINRAAdapter({})
+
+    async def _fake_client() -> _Client:
+        return _Client()
+
+    async def _fake_auth() -> None:
+        return None
+
+    adapter._client_ = _fake_client  # type: ignore[assignment]
+    adapter._maybe_auth = _fake_auth  # type: ignore[assignment]
+
+    df = asyncio.run(adapter.ats_weekly("AAPL", limit=50))
+
+    assert isinstance(df, pd.DataFrame) and not df.empty
+    body = captured["json"]
+    fields = {f["fieldName"]: f["fieldValue"] for f in body["compareFilters"]}
+    assert fields.get("summaryTypeCode") == "ATS_W_SMBL"
+    assert fields.get("issueSymbolIdentifier") == "AAPL"
+    assert captured["url"].endswith("/name/weeklySummary")
+
+
+# ── BRIEF: composes from Awareness rows (TOP macro + CN watchlist) ───────────
+def test_brief_reads_awareness_rows_for_both_legs() -> None:
+    import httpx
+
+    from showme.engine.data_sources.awareness import AwarenessClient
+    from showme.engine.functions.news.brief import BRIEFFunction
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        symbols = request.url.params.get("symbols")
+        sym = symbols or "MACRO"
+        row = {
+            "id": f"{sym}-1",
+            "title": f"{sym} headline",
+            "url": f"https://x/{sym}",
+            "publisher_name": "Reuters",
+            "symbols": [symbols] if symbols else [],
+        }
+        body = {"data": [row], "meta": {"providers": [], "notes": [], "generated_at": None}}
+        return httpx.Response(200, json=body)
+
+    client = AwarenessClient("http://aw.test", transport=httpx.MockTransport(handler), autostart=False)
+    fn = BRIEFFunction()
+    fn._awareness = client
+    res = asyncio.run(fn.execute(watchlist=["AAPL"]))
+    data = res.data
+    assert data["status"] == "ok"
+    assert data["article_count"] == 2
+    assert "placeholder" not in str(data).lower()
+    # both a macro story and the watchlist story should appear
+    sections = {a.get("section") for a in data["articles"]}
+    assert sections == {"top_stories", "watchlist"}
+
+
+if __name__ == "__main__":  # pragma: no cover
+    raise SystemExit(pytest.main([__file__, "-q"]))

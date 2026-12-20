@@ -1,0 +1,99 @@
+# free signals: https://194-242-56-10.sslip.io/m/gh
+# cargo-audit config — see https://docs.rs/cargo-audit/
+#
+# CONTEXT: `cargo audit` had never actually executed in CI. The rust job died
+# earlier in the pipeline on every run, and once that was fixed the pinned
+# cargo-audit ^0.21 could not even load the advisory database ("unsupported
+# CVSS version: 4.0"). With the pin at ^0.22 the audit runs for the first
+# time, and the entries below are the backlog it surfaced.
+#
+# Everything ignored here was checked with `cargo tree -i <crate> --target all`
+# and is either not compiled into the shipped binary or not reachable from
+# attacker-controlled input. Shipped targets: every published release so far is
+# a Windows x64 installer (packaging/build_windows.ps1), and release.yml is set
+# up for macOS/aarch64-apple-darwin. Cargo.lock is platform-agnostic, so
+# cargo-audit also sees the Linux tree, which is never shipped. Re-checked for
+# both shipped targets on 2026-12-02.
+#
+# Two advisories found in the same pass were REAL and were fixed by updating
+# the lockfile rather than ignored:
+#   RUSTSEC-2026-0185  quinn-proto 0.11.14 -> 0.11.16  (remote memory exhaustion)
+#   RUSTSEC-2026-0190  anyhow 1.0.102 -> 1.0.104       (Error::downcast_mut unsoundness)
+#
+# Re-check this list whenever Tauri is bumped — most entries resolve upstream.
+
+[advisories]
+ignore = [
+  # ── quick-xml DoS advisories (unbounded namespace allocation / quadratic
+  # attribute scan on hostile XML). Patched in >=0.41.0, but both parents pin
+  # below that, so clearing these is blocked on an upstream bump.
+  #   quick-xml 0.37.5 <- tauri-winrt-notification <- notify-rust
+  #                    <- tauri-plugin-notification  — compiled into the
+  #     Windows build, but tauri-winrt-notification 0.7.2 only calls
+  #     quick_xml::escape::escape (9 call sites, building toast XML) and never
+  #     uses the XML reader, so these parser-side advisories are unreachable.
+  #   quick-xml 0.39.4 <- plist <- tauri             — parses Apple property
+  #     lists (the app's own Info.plist / bundle metadata), not attacker-
+  #     supplied XML. showMe's own source calls neither quick_xml nor plist.
+  "RUSTSEC-2026-0194",  # quick-xml quadratic duplicate-attribute scan
+  "RUSTSEC-2026-0195",  # quick-xml unbounded namespace-declaration allocation
+
+  # ── GTK 0.18 stack: Tauri's LINUX backend. Present in Cargo.lock, never
+  # built for Windows or macOS. Unmaintained-crate notices, not CVEs.
+  "RUSTSEC-2024-0411",  # gdkwayland-sys unmaintained
+  "RUSTSEC-2024-0412",  # gdk unmaintained
+  "RUSTSEC-2024-0413",  # atk unmaintained
+  "RUSTSEC-2024-0414",  # gdkx11-sys unmaintained
+  "RUSTSEC-2024-0415",  # gtk unmaintained
+  "RUSTSEC-2024-0416",  # atk-sys unmaintained
+  "RUSTSEC-2024-0417",  # gdkx11 unmaintained
+  "RUSTSEC-2024-0418",  # gdk-sys unmaintained
+  "RUSTSEC-2024-0419",  # gtk3-macros unmaintained
+  "RUSTSEC-2024-0420",  # gtk-sys unmaintained
+  "RUSTSEC-2024-0429",  # glib VariantStrIter unsoundness — same Linux stack
+  "RUSTSEC-2024-0345",  # cocoa 0.26 unmaintained; retained for tray-icon glue
+                        # while the macOS surface migrates to objc2
+
+  # ── Build-time only: not linked into the shipped binary.
+  #   proc-macro-error <- glib-macros (proc-macro)  — Linux stack, build time
+  #   unic-* <- urlpattern <- tauri-utils <- tauri-build [build-dependencies]
+  "RUSTSEC-2024-0370",  # proc-macro-error unmaintained
+  "RUSTSEC-2025-0075",  # unic-char-range unmaintained
+  "RUSTSEC-2025-0080",  # unic-common unmaintained
+  "RUSTSEC-2025-0081",  # unic-char-property unmaintained
+  "RUSTSEC-2025-0098",  # unic-ucd-version unmaintained
+  "RUSTSEC-2025-0100",  # unic-ucd-ident unmaintained
+
+  # ── 2026-12-02 pass (first run on macos-15). Since v0.3.0 a Windows NSIS build
+  # ships too, so these were checked for windows AND macos. Fixed in the lockfile
+  # instead of ignored: cookie 0.18.3, quinn-proto 0.11.19, quinn-udp 0.5.16,
+  # rustls 0.23.47, rustls-webpki 0.103.17, url 2.5.9, webpki-roots and
+  # webpki-root-certs 1.0.12, tokio 1.54.1, event-listener 5.4.2, rustix 1.1.6,
+  # and the yanked async-executor / chacha20.
+  #
+  # zip 4.6.1 <- tauri-plugin-updater (2.10.1; the newest release compatible with
+  # tauri 2.11, 2.12.0, still pins zip 4.x). Fixed only in zip >= 9. The updater
+  # unzips only on Windows, only a .zip update artifact, and only after
+  # Update::download has checked the minisign signature against the pubkey in
+  # tauri.conf.json (showMe calls download_and_install; tauri/src/commands.rs).
+  # A hostile archive would need the release signing key. Drop these when the
+  # updater moves to zip >= 9.
+  "RUSTSEC-2026-0367",  # zip SUID/SGID bits preserved on extract
+  "RUSTSEC-2026-0368",  # zip extract creates symlinks pointing outside the target
+  "RUSTSEC-2026-0369",  # zip extract applies Unix permissions through symlinks
+  "RUSTSEC-2026-0429",  # zip extract aborts on a huge symlink entry
+  "RUSTSEC-2026-0545",  # zip AES entries without MAC check on short data
+  "RUSTSEC-2026-0548",  # zip ZipStreamReader local-header vs central-directory names
+  # rkyv 0.7.46 <- rust_decimal's optional `rkyv` feature, which nothing enables:
+  # `cargo tree -i rkyv --target all -e all` is empty, so it is never compiled.
+  "RUSTSEC-2026-0235",  # rkyv archive validation
+  # Unmaintained notices, not vulnerabilities:
+  #   chrono <- serde_with's optional chrono feature; not compiled (cargo tree -i
+  #     chrono --target all is empty).
+  #   zbus_names / zvariant / zvariant_derive <- zbus <- notify-rust: the LINUX
+  #     D-Bus notification backend, never built for windows or macos.
+  "RUSTSEC-2026-0543",  # chrono unmaintained
+  "RUSTSEC-2026-0370",  # zvariant unmaintained
+  "RUSTSEC-2026-0371",  # zbus_names unmaintained
+  "RUSTSEC-2026-0372",  # zvariant_derive unmaintained
+]
